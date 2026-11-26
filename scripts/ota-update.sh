@@ -61,7 +61,9 @@ done
 log() {
   local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
   echo "$msg"
-  echo "$msg" >> "$LOG_FILE" 2>/dev/null || true
+  # The group catches the error of the redirection itself (no write access to $LOG_FILE): with
+  # `>> file 2>/dev/null` the >> fails before stderr is redirected, and bash prints the error.
+  { echo "$msg" >> "$LOG_FILE"; } 2>/dev/null || true
 }
 
 cleanup() {
