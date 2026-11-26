@@ -47,8 +47,10 @@ jobs:
         working-directory: frontend
         run: |
           echo "Uploading frontend.tar.gz for version ${{ steps.version.outputs.VERSION }}..."
+          # The OTA server admin API needs X-API-Key (server ADMIN_API_KEY = repository secret OTA_ADMIN_API_KEY)
           RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
             "${{ secrets.OTA_SERVER_URL }}/api/ota/nas/artifacts/${{ steps.version.outputs.VERSION }}/upload" \
+            -H "X-API-Key: ${{ secrets.OTA_ADMIN_API_KEY }}" \
             -F "file=@frontend.tar.gz")
           HTTP_CODE=$(echo "$RESPONSE" | tail -1)
           BODY=$(echo "$RESPONSE" | head -n -1)
@@ -63,7 +65,8 @@ jobs:
         run: |
           echo "Updating firmware record with git hash ${{ steps.git_hash.outputs.GIT_HASH }}..."
           # Get firmware list and find the one matching our version
-          FIRMWARE_LIST=$(curl -s "${{ secrets.OTA_SERVER_URL }}/api/firmware?device_type_id=${{ vars.OTA_DEVICE_TYPE_ID || '1' }}")
+          FIRMWARE_LIST=$(curl -s -H "X-API-Key: ${{ secrets.OTA_ADMIN_API_KEY }}" \
+            "${{ secrets.OTA_SERVER_URL }}/api/firmware?device_type_id=${{ vars.OTA_DEVICE_TYPE_ID || '1' }}")
           FIRMWARE_ID=$(echo "$FIRMWARE_LIST" | python3 -c "
           import sys, json
           data = json.load(sys.stdin)
@@ -76,6 +79,7 @@ jobs:
 
           if [ -n "$FIRMWARE_ID" ]; then
             curl -s -X PUT "${{ secrets.OTA_SERVER_URL }}/api/firmware/$FIRMWARE_ID" \
+              -H "X-API-Key: ${{ secrets.OTA_ADMIN_API_KEY }}" \
               -H "Content-Type: application/json" \
               -d "{\"git_hash\": \"$(git rev-parse HEAD)\", \"git_hash_short\": \"${{ steps.git_hash.outputs.GIT_HASH }}\"}"
             echo "Firmware $FIRMWARE_ID updated with hash ${{ steps.git_hash.outputs.GIT_HASH }}"
