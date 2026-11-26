@@ -29,6 +29,8 @@ DEVICE_ID="${OTA_DEVICE_ID:-1}"
 DEPLOY_MODE="${OTA_DEPLOY_MODE:-systemd}"
 APP_DIR="${OTA_APP_DIR:-/opt/protech-nas}"
 WEB_DIR="${OTA_WEB_DIR:-/var/www/protech-nas}"
+# Device token for the OTA server (shared with backend/src/services/ota_client.py)
+TOKEN_FILE="${OTA_TOKEN_FILE:-$PROJECT_ROOT/backend/.ota_device_token}"
 
 # Use project root as APP_DIR in dev mode
 if [ ! -d "$APP_DIR" ] && [ -d "$PROJECT_ROOT/.git" ]; then
@@ -67,6 +69,42 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# ─── Device token (X-Device-Token) ───────────────────────────────────────────
+# The OTA server issues a token once, in the response of a check that sends "request_token": true.
+# It is kept in $TOKEN_FILE (mode 600) and sent on every request. After an admin reset on the
+# server the old token gets 401: the check forgets it and asks for a new one, once.
+
+DEVICE_TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d '[:space:]' || true)
+
+auth_header() {   # prints the curl arguments for the token (nothing without a token)
+  if [ -n "$DEVICE_TOKEN" ]; then
+    printf '%s\n' "-H" "X-Device-Token: $DEVICE_TOKEN"
+  fi
+}
+
+save_token() {
+  local tmp
+  tmp=$(umask 077 && mktemp "$(dirname "$TOKEN_FILE")/.ota_device_token.XXXXXX") || return 1
+  printf '%s' "$1" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$TOKEN_FILE"
+}
+
+# MAC of the default-route interface, else the first physical NIC (Docker bridges etc. are skipped:
+# the server compares the MAC when it issues the token)
+primary_mac() {
+  local dev mac
+  dev=$(awk 'NR > 1 && $2 == "00000000" { print $1; exit }' /proc/net/route 2>/dev/null || true)
+  if [ -n "$dev" ] && [ -e "/sys/class/net/$dev/device" ]; then
+    mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+    [ -n "$mac" ] && [ "$mac" != "00:00:00:00:00:00" ] && { echo "$mac"; return; }
+  fi
+  for d in /sys/class/net/*; do
+    [ -e "$d/device" ] || continue
+    mac=$(cat "$d/address" 2>/dev/null || true)
+    [ -n "$mac" ] && [ "$mac" != "00:00:00:00:00:00" ] && { echo "$mac"; return; }
+  done
+  echo ""
+}
+
 # ─── Lock check ──────────────────────────────────────────────────────────────
 
 if [ -f "$LOCK_FILE" ]; then
@@ -93,18 +131,56 @@ log "OTA Server: $SERVER_URL | Device ID: $DEVICE_ID | Mode: $DEPLOY_MODE"
 
 log "Checking for updates..."
 
-RESPONSE=$(curl -s --max-time 15 -X POST "$SERVER_URL/api/ota/nas/check" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"device_id\": $DEVICE_ID,
-    \"current_version\": \"$CURRENT_VERSION\",
-    \"current_git_hash\": \"$CURRENT_HASH\",
-    \"device_type\": \"nas\",
-    \"deploy_mode\": \"$DEPLOY_MODE\"
-  }" 2>/dev/null) || {
+MAC_ADDRESS=$(primary_mac)
+
+ota_check() {   # prints the response body, then the HTTP status code on the last line
+  local request_token=true
+  [ -n "$DEVICE_TOKEN" ] && request_token=false
+  local body
+  body=$(jq -n --argjson id "$DEVICE_ID" --arg v "$CURRENT_VERSION" --arg h "$CURRENT_HASH" \
+    --arg mode "$DEPLOY_MODE" --arg mac "$MAC_ADDRESS" --argjson req "$request_token" \
+    '{device_id: $id, current_version: $v, current_git_hash: $h, device_type: "nas",
+      deploy_mode: $mode, mac_address: (if $mac == "" then null else $mac end), request_token: $req}')
+  local -a auth
+  mapfile -t auth < <(auth_header)
+  curl -s --max-time 15 -w "\n%{http_code}" -X POST "$SERVER_URL/api/ota/nas/check" \
+    -H "Content-Type: application/json" ${auth[@]+"${auth[@]}"} -d "$body"
+}
+
+RESULT=$(ota_check 2>/dev/null) || {
   log "ERROR: Cannot connect to OTA server at $SERVER_URL"
   exit 1
 }
+HTTP_CODE=$(echo "$RESULT" | tail -1)
+if [ "$HTTP_CODE" = "401" ] && [ -n "$DEVICE_TOKEN" ]; then
+  log "Device token rejected by the server (reset by the admin?); asking for a new one"
+  rm -f "$TOKEN_FILE"
+  DEVICE_TOKEN=""
+  RESULT=$(ota_check 2>/dev/null) || {
+    log "ERROR: Cannot connect to OTA server at $SERVER_URL"
+    exit 1
+  }
+  HTTP_CODE=$(echo "$RESULT" | tail -1)
+fi
+RESPONSE=$(echo "$RESULT" | sed '$d')
+if [ "$HTTP_CODE" = "401" ]; then
+  log "ERROR: OTA server rejected this device (401): no valid device token. Ask the server admin to check the device's authentication log."
+  exit 1
+fi
+if [ "$HTTP_CODE" != "200" ]; then
+  log "ERROR: OTA server error (HTTP $HTTP_CODE)"
+  exit 1
+fi
+
+NEW_TOKEN=$(echo "$RESPONSE" | jq -r '.device_token // empty' 2>/dev/null || true)
+if [ -n "$NEW_TOKEN" ]; then
+  if save_token "$NEW_TOKEN"; then
+    DEVICE_TOKEN="$NEW_TOKEN"
+    log "Device token received and saved to $TOKEN_FILE"
+  else
+    log "ERROR: Cannot save the device token to $TOKEN_FILE"
+  fi
+fi
 
 UPDATE_AVAILABLE=$(echo "$RESPONSE" | jq -r '.update_available' 2>/dev/null || echo "false")
 
@@ -130,7 +206,8 @@ fi
 
 log "Fetching download info..."
 
-DOWNLOAD_INFO=$(curl -s --max-time 15 "$SERVER_URL/api/ota/nas/download/$DEVICE_ID" 2>/dev/null) || {
+mapfile -t AUTH < <(auth_header)
+DOWNLOAD_INFO=$(curl -s --max-time 15 ${AUTH[@]+"${AUTH[@]}"} "$SERVER_URL/api/ota/nas/download/$DEVICE_ID" 2>/dev/null) || {
   log "ERROR: Cannot fetch download info"
   exit 1
 }
@@ -307,16 +384,12 @@ sudo rm -rf "${WEB_DIR}.bak" 2>/dev/null || true
 
 log "Reporting result: $STATUS"
 
+REPORT_BODY=$(jq -n --argjson id "$DEVICE_ID" --arg from "$CURRENT_VERSION" --arg to "$LATEST_VERSION" \
+  --arg hash "$TARGET_HASH" --arg status "$STATUS" --arg err "${ERROR:-}" \
+  '{device_id: $id, from_version: $from, to_version: $to, to_git_hash: $hash, status: $status, error_message: $err}')
+mapfile -t AUTH < <(auth_header)
 curl -s --max-time 15 -X POST "$SERVER_URL/api/ota/nas/report" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"device_id\": $DEVICE_ID,
-    \"from_version\": \"$CURRENT_VERSION\",
-    \"to_version\": \"$LATEST_VERSION\",
-    \"to_git_hash\": \"$TARGET_HASH\",
-    \"status\": \"$STATUS\",
-    \"error_message\": \"$ERROR\"
-  }" > /dev/null 2>&1 || true
+  -H "Content-Type: application/json" ${AUTH[@]+"${AUTH[@]}"} -d "$REPORT_BODY" > /dev/null 2>&1 || true
 
 log "Update finished: $STATUS (v$CURRENT_VERSION → v$LATEST_VERSION)"
 

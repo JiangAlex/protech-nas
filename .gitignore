@@ -2,6 +2,9 @@ node_modules/
 .venv/
 dist/
 .env
+# OTA device token (written by the OTA client, see backend/src/services/ota_client.py)
+.ota_device_token
+.ota_device_token.*
 __pycache__/
 *.pyc
 .pio

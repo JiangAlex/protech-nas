@@ -536,6 +536,7 @@ except ImportError:
     _HAS_HTTPX = False
 
 from ..config import settings
+from . import ota_client
 
 
 def _get_current_version() -> str:
@@ -555,21 +556,12 @@ def _get_current_version() -> str:
 
 
 def _get_mac_address() -> str:
-    """Get the MAC address of the primary network interface."""
-    import glob as _mac_glob
-    # Find the first non-loopback interface with a valid MAC
-    for iface_path in sorted(_mac_glob.glob("/sys/class/net/*/address")):
-        iface_name = iface_path.split("/")[-2]
-        if iface_name == "lo":
-            continue
-        try:
-            with open(iface_path) as f:
-                mac = f.read().strip()
-            if mac and mac != "00:00:00:00:00:00":
-                return mac
-        except OSError:
-            continue
-    return ""
+    """Get the MAC address of the primary network interface (default route, else the first physical NIC).
+
+    Docker bridges and other virtual interfaces are skipped: the OTA server compares the MAC when it
+    issues the device token, and their MAC changes when they are recreated.
+    """
+    return ota_client.primary_mac()
 
 
 def _get_current_git_hash() -> str:
@@ -606,9 +598,11 @@ def check_updates() -> dict:
 
     try:
         with httpx.Client(timeout=15) as client:
-            resp = client.post(
-                f"{settings.OTA_SERVER_URL}/api/ota/nas/check",
-                json={
+            # Sends the device token (X-Device-Token), or asks for one; see ota_client
+            data = ota_client.check(
+                client,
+                settings.OTA_SERVER_URL,
+                {
                     "device_id": settings.OTA_DEVICE_ID,
                     "current_version": current_version,
                     "current_git_hash": current_hash,
@@ -617,11 +611,15 @@ def check_updates() -> dict:
                     "deploy_mode": settings.OTA_DEPLOY_MODE,
                 },
             )
-            resp.raise_for_status()
-            data = resp.json()
     except httpx.ConnectError:
         return {"success": False, "error": f"Cannot connect to OTA server: {settings.OTA_SERVER_URL}"}
     except httpx.HTTPStatusError as e:
+        if e.response.status_code == 401:
+            return {
+                "success": False,
+                "error": "OTA server rejected this device (401): no valid device token. "
+                         "Ask the server admin to check the device's authentication log or reset its token.",
+            }
         return {"success": False, "error": f"OTA server error: {e.response.status_code}"}
     except Exception as e:
         return {"success": False, "error": f"OTA check failed: {str(e)}"}
@@ -643,7 +641,8 @@ def _get_download_info() -> dict | None:
     try:
         with httpx.Client(timeout=15) as client:
             resp = client.get(
-                f"{settings.OTA_SERVER_URL}/api/ota/nas/download/{settings.OTA_DEVICE_ID}"
+                f"{settings.OTA_SERVER_URL}/api/ota/nas/download/{settings.OTA_DEVICE_ID}",
+                headers=ota_client.auth_headers(),
             )
             if resp.status_code == 404:
                 return None
@@ -659,6 +658,7 @@ def _report_update(from_version: str, to_version: str, to_git_hash: str, status:
         with httpx.Client(timeout=15) as client:
             client.post(
                 f"{settings.OTA_SERVER_URL}/api/ota/nas/report",
+                headers=ota_client.auth_headers(),
                 json={
                     "device_id": settings.OTA_DEVICE_ID,
                     "from_version": from_version,
